@@ -13,8 +13,13 @@ on:
 permissions:
   contents: write
 
+concurrency: release
+
 env:
   UPSTREAM: https://www.bamsoftware.com/git/dnstt.git
+  # David Fifield's key, which signs upstream tags; the public key is in
+  # .github/upstream-signing-key.asc.
+  UPSTREAM_KEY: AD1AB35C674DF572FBCE8B0A6BC758CBC11F6276
 
 jobs:
   release:
@@ -25,24 +30,32 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Fetch the upstream tag
+      - name: Fetch and verify the upstream tag
         id: tag
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          if [ -z "$TAG" ]; then
-            TAG=$(git ls-remote --tags --refs "$UPSTREAM" 'v*' | sed 's|.*refs/tags/||' | sort -V | tail -1)
-          fi
+          set -o pipefail
+          NEWEST=$(git ls-remote --tags --refs "$UPSTREAM" 'v*' | sed 's|.*refs/tags/||' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          TAG=${TAG:-$NEWEST}
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::invalid tag: $TAG"; exit 1
           fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::release $TAG already exists"; exit 1
           fi
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --quiet --import .github/upstream-signing-key.asc
           git fetch --no-tags "$UPSTREAM" "refs/tags/$TAG:refs/tags/$TAG"
+          if ! git verify-tag --raw "$TAG" 2>&1 | grep -qE "^\[GNUPG:\] VALIDSIG .* $UPSTREAM_KEY\$"; then
+            echo "::error::$TAG is not signed by $UPSTREAM_KEY"; exit 1
+          fi
           git checkout -q "$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "latest=$([ "$TAG" = "$NEWEST" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
         uses: actions/setup-go@v7
@@ -53,25 +66,28 @@ jobs:
       - name: Build
         env:
           CGO_ENABLED: '0'
+          DIST: ${{ runner.temp }}/dist
         run: |
-          mkdir -p dist
+          mkdir -p "$DIST"
           for os in linux darwin windows; do
             for arch in amd64 arm64; do
               ext=""; [ "$os" = windows ] && ext=".exe"
               for cmd in dnstt-server dnstt-client; do
-                GOOS=$os GOARCH=$arch go build -trimpath -ldflags="-s -w" -o "dist/$cmd-$os-$arch$ext" "./$cmd"
+                GOOS=$os GOARCH=$arch go build -trimpath -ldflags="-s -w" -o "$DIST/$cmd-$os-$arch$ext" "./$cmd"
               done
             done
           done
-          cd dist && sha256sum -- * > checksums.sha256 && cat checksums.sha256
+          cd "$DIST" && sha256sum -- * > checksums.sha256 && cat checksums.sha256
 
       # gh uploads the assets to a draft and publishes it once all are up.
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
+          LATEST: ${{ steps.tag.outputs.latest }}
+          DIST: ${{ runner.temp }}/dist
         run: |
           git push origin "refs/tags/$TAG"
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+          gh release create "$TAG" "$DIST"/* --repo "$GITHUB_REPOSITORY" --verify-tag --latest="$LATEST" \
             --title "dnstt $TAG" \
-            --notes "Builds of upstream dnstt $TAG (https://www.bamsoftware.com/software/dnstt/). See CHANGELOG for changes."
+            --notes "Builds of upstream dnstt $TAG (https://www.bamsoftware.com/software/dnstt/), whose tag is signed by $UPSTREAM_KEY. See CHANGELOG for changes."
