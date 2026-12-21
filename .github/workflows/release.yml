@@ -38,7 +38,8 @@ jobs:
         run: |
           set -o pipefail
           NEWEST=$(git ls-remote --tags --refs "$UPSTREAM" 'v*' | sed 's|.*refs/tags/||' \
-            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1) \
+            || { echo "::error::no release tags found upstream"; exit 1; }
           TAG=${TAG:-$NEWEST}
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::invalid tag: $TAG"; exit 1
@@ -50,8 +51,16 @@ jobs:
           mkdir -m 700 "$GNUPGHOME"
           gpg --batch --quiet --import .github/upstream-signing-key.asc
           git fetch --no-tags "$UPSTREAM" "refs/tags/$TAG:refs/tags/$TAG"
-          if ! git verify-tag --raw "$TAG" 2>&1 | grep -qE "^\[GNUPG:\] VALIDSIG .* $UPSTREAM_KEY\$"; then
+          # A good signature (git verify-tag fails on bad, revoked or
+          # unknown-key ones) by the pinned key, on a tag object that names
+          # itself $TAG, so an old signed tag cannot pass as a new version.
+          if ! status=$(git verify-tag --raw "$TAG" 2>&1) \
+            || ! grep -qE "^\[GNUPG:\] VALIDSIG .* $UPSTREAM_KEY\$" <<<"$status" \
+            || grep -q '^\[GNUPG:\] REVKEYSIG' <<<"$status"; then
             echo "::error::$TAG is not signed by $UPSTREAM_KEY"; exit 1
+          fi
+          if [ "$(git cat-file tag "$TAG" | sed -n '1,/^$/s/^tag //p')" != "$TAG" ]; then
+            echo "::error::the tag object fetched as $TAG names another tag"; exit 1
           fi
           git checkout -q "$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
