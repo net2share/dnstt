@@ -1,0 +1,77 @@
+name: Release
+
+# Builds a tagged upstream dnstt release and publishes it here under the
+# same tag, with checksums.sha256. Run it by hand with the upstream tag.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (e.g. v1.20260501.0); empty for the latest'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://www.bamsoftware.com/git/dnstt.git
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Fetch the upstream tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -z "$TAG" ]; then
+            TAG=$(git ls-remote --tags --refs "$UPSTREAM" 'v*' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::invalid tag: $TAG"; exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $TAG already exists"; exit 1
+          fi
+          git fetch --no-tags "$UPSTREAM" "refs/tags/$TAG:refs/tags/$TAG"
+          git checkout -q "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p dist
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              ext=""; [ "$os" = windows ] && ext=".exe"
+              for cmd in dnstt-server dnstt-client; do
+                GOOS=$os GOARCH=$arch go build -trimpath -ldflags="-s -w" -o "dist/$cmd-$os-$arch$ext" "./$cmd"
+              done
+            done
+          done
+          cd dist && sha256sum -- * > checksums.sha256 && cat checksums.sha256
+
+      # gh uploads the assets to a draft and publishes it once all are up.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          git push origin "refs/tags/$TAG"
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "dnstt $TAG" \
+            --notes "Builds of upstream dnstt $TAG (https://www.bamsoftware.com/software/dnstt/). See CHANGELOG for changes."
